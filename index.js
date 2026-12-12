@@ -3,17 +3,131 @@
  *
  * The browser renders the PDF itself (pdf.js, served from this package), so this
  * half only has to:
- *  1. hand the browser the pdf.js module + worker, and
- *  2. turn one cropped selection into question text, concepts, a worked solution
- *     and a set of similar questions.
+ *  1. hand the browser the pdf.js module + worker,
+ *  2. convert Office documents (.doc/.docx/.rtf/.odt) to PDF when a converter exists,
+ *  3. turn one cropped selection into question text, concepts, a worked solution
+ *     and a set of similar questions,
+ *  4. keep the local question bank.
  */
+import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { readFile, mkdir, rename, unlink, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { access, mkdtemp, readFile, mkdir, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const inject = ['webServer']
+
+/* ---------- Office 文档转 PDF（优先用 DSH 自带的 LibreOffice Kit） ---------- */
+
+const CONVERT_TIMEOUT_MS = 180000
+const CONVERT_MAX_BYTES = 48 * 1024 * 1024
+
+/** DSH 安装目录里的 libreoffice-kit CLI 路径候选（跨平台）。 */
+function kitCliCandidates() {
+  const roots = []
+  if (process.resourcesPath) roots.push(process.resourcesPath)
+  try {
+    roots.push(join(dirname(process.execPath), 'resources'))
+  } catch {
+    /* ignore */
+  }
+  const out = []
+  for (const root of roots) {
+    for (const asar of ['app.asar.unpacked', 'app.asar']) {
+      out.push(join(root, asar, 'dsh', 'node_modules', '@deepseek-ai', 'libreoffice-kit', 'lib', 'cli.js'))
+      out.push(join(root, asar, 'node_modules', '@deepseek-ai', 'libreoffice-kit', 'lib', 'cli.js'))
+    }
+  }
+  return out
+}
+
+async function findKitCli() {
+  for (const candidate of kitCliCandidates()) {
+    try {
+      await access(candidate)
+      return candidate
+    } catch {
+      /* 继续找下一个 */
+    }
+  }
+  return null
+}
+
+function runProcess(command, args, env, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let child
+    try {
+      child = spawn(command, args, { env, windowsHide: true })
+    } catch (error) {
+      reject(error)
+      return
+    }
+    let stdout = ''
+    let stderr = ''
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {
+        /* ignore */
+      }
+      reject(new Error('文档转换超时，请改在 Word 里另存为 PDF 后再导入'))
+    }, timeoutMs)
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk
+    })
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk
+    })
+    child.on('error', (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.on('close', (code) => {
+      clearTimeout(timer)
+      if (code === 0) resolve({ stdout, stderr })
+      else reject(new Error((stderr || stdout || `转换程序退出码 ${code}`).trim().slice(0, 400)))
+    })
+  })
+}
+
+/** 把 Office 文档（.doc/.docx/.rtf/.odt）转成 PDF 字节；失败抛错。 */
+async function convertOfficeToPdf(buffer, originalName) {
+  const workDir = await mkdtemp(join(tmpdir(), 'exam-analyzer-conv-'))
+  const ext = (String(originalName).split('.').pop() || 'doc').toLowerCase().replace(/[^a-z0-9]/g, '') || 'doc'
+  const inputPath = join(workDir, `input.${ext}`)
+  const outputPath = join(workDir, 'output.pdf')
+  await writeFile(inputPath, buffer)
+  try {
+    const kit = await findKitCli()
+    if (kit) {
+      const env = { ...process.env }
+      // DSH 主进程是 Electron：用同一个可执行文件以 Node 模式跑 cli.js
+      if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = '1'
+      await runProcess(
+        process.execPath,
+        [kit, 'convert', '--input', inputPath, '--output', outputPath],
+        env,
+        CONVERT_TIMEOUT_MS,
+      )
+    } else {
+      // 退回系统安装的 LibreOffice
+      await runProcess(
+        'soffice',
+        ['--headless', '--norestore', '--convert-to', 'pdf', '--outdir', workDir, inputPath],
+        process.env,
+        CONVERT_TIMEOUT_MS,
+      )
+    }
+    const pdf = await readFile(outputPath)
+    if (pdf.length < 5 || pdf.subarray(0, 4).toString('latin1') !== '%PDF') {
+      throw new Error('转换器没有输出有效的 PDF')
+    }
+    return pdf
+  } finally {
+    rm(workDir, { recursive: true, force: true }).catch(() => {})
+  }
+}
 
 /* ---------- 本地题库 ---------- */
 
@@ -584,6 +698,29 @@ export function apply(ctx, config) {
             if (!base64) return sendJson({ ok: false, error: '缺少页面图片' }, 400)
             const questions = await solvePage(Buffer.from(base64, 'base64'), body?.page, mediaTypeOf(dataUrl))
             return sendJson({ ok: true, data: { questions } })
+          }
+
+          if (suffix === '/convert-doc' && req.method === 'POST') {
+            const body = JSON.parse((await readBody(req)).toString('utf8') || '{}')
+            const data = typeof body?.data === 'string' ? body.data : ''
+            if (!data) return sendJson({ ok: false, error: '缺少文件内容' }, 400)
+            const buffer = Buffer.from(data, 'base64')
+            if (!buffer.length) return sendJson({ ok: false, error: '文件内容为空' }, 400)
+            if (buffer.length > CONVERT_MAX_BYTES) {
+              return sendJson({ ok: false, error: '文件太大（超过 48 MB），请先在 Word 里另存为 PDF' }, 413)
+            }
+            try {
+              const pdf = await convertOfficeToPdf(buffer, String(body?.name || 'input.doc'))
+              return sendJson({ ok: true, data: { pdf: pdf.toString('base64'), size: pdf.length } })
+            } catch (error) {
+              return sendJson(
+                {
+                  ok: false,
+                  error: `Word 文档转换失败：${error?.message || String(error)}`,
+                },
+                500,
+              )
+            }
           }
 
           if (suffix === '/analyze' && req.method === 'POST') {

@@ -220,6 +220,24 @@ window.__ModuleLoader__.load({
       return { entries, readEntry }
     }
 
+    /** Uint8Array → base64（分块，避免大文件爆栈）。 */
+    const bytesToBase64 = (bytes) => {
+      let binary = ''
+      const chunk = 0x8000
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk))
+      }
+      return btoa(binary)
+    }
+
+    /** base64 → Uint8Array。 */
+    const base64ToBytes = (base64) => {
+      const binary = atob(String(base64 || ''))
+      const out = new Uint8Array(binary.length)
+      for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i)
+      return out
+    }
+
     const bytesToDataUrl = (bytes, path) => {
       const ext = String(path || '').split('.').pop().toLowerCase()
       const mime =
@@ -1659,32 +1677,53 @@ window.__ModuleLoader__.load({
         setAllPages([])
         setDetailItems([])
         const lowerName = String(file.name || '').toLowerCase()
+        const isPdf = lowerName.endsWith('.pdf')
         const isDocx = lowerName.endsWith('.docx')
-        const isLegacyDoc = lowerName.endsWith('.doc')
-        setStatus(isDocx ? '正在解析 Word 文档…' : '正在解析 PDF…')
+        const isOffice = /\.(doc|docx|rtf|odt|wps)$/.test(lowerName)
+        setStatus(isPdf ? '正在解析 PDF…' : '正在转换 Word 文档…')
         try {
-          if (isLegacyDoc) {
-            throw new Error('暂不支持老的 .doc 格式：请在 Word 里「另存为」.docx（或 PDF）后再导入')
+          let bytes = null
+          if (isOffice) {
+            const raw = new Uint8Array(await file.arrayBuffer())
+            try {
+              const res = await postJson('/api/exam-analyzer/convert-doc', {
+                name: file.name,
+                data: bytesToBase64(raw),
+              })
+              if (!res.ok) throw new Error(res.error || '转换失败')
+              bytes = base64ToBytes(res.data.pdf)
+              setStatus('正在解析转换后的 PDF…')
+            } catch (err) {
+              if (!isDocx) {
+                throw new Error(
+                  `无法打开 ${file.name}：${err.message}。请在 Word 里「另存为」PDF 或 .docx 后再导入`,
+                )
+              }
+              // .docx 兜底：浏览器内重排（无 Office/LibreOffice 也能用）
+              setStatus('转换器不可用，改用内置渲染…')
+              const buffer = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength)
+              const html = await docxToHtml(buffer)
+              setStatus('正在排版…')
+              const shotPages = await rasterizeHtml(html, (done, total) =>
+                setStatus(`正在生成第 ${done} / ${total} 页…`),
+              )
+              setDoc({
+                name: file.name,
+                pages: shotPages.map((page, index) => ({
+                  index,
+                  url: page.url,
+                  width: page.width,
+                  height: page.height,
+                })),
+              })
+              setCurrent(0)
+              return
+            }
+          } else if (isPdf) {
+            bytes = new Uint8Array(await file.arrayBuffer())
+          } else {
+            throw new Error('只支持 PDF、Word（.doc / .docx）、RTF、ODT 文件')
           }
-          if (isDocx) {
-            const html = await docxToHtml(await file.arrayBuffer())
-            setStatus('正在排版…')
-            const shotPages = await rasterizeHtml(html, (done, total) =>
-              setStatus(`正在生成第 ${done} / ${total} 页…`),
-            )
-            setDoc({
-              name: file.name,
-              pages: shotPages.map((page, index) => ({
-                index,
-                url: page.url,
-                width: page.width,
-                height: page.height,
-              })),
-            })
-            setCurrent(0)
-            return
-          }
-          const bytes = new Uint8Array(await file.arrayBuffer())
           const pdfjs = await loadPdfjs()
           const pdf = await pdfjs.getDocument({ data: bytes, isEvalSupported: false }).promise
           pdfRef.current = pdf
@@ -2114,7 +2153,7 @@ window.__ModuleLoader__.load({
         },
         e('div', { style: { fontSize: 34, marginBottom: 10 } }, '📄'),
         e('div', { style: { fontSize: 14, fontWeight: 600, color: T.text, marginBottom: 6 } },
-          '选择或拖入一份 PDF / Word 试卷'),
+          '选择或拖入一份 PDF / Word 试卷（.docx、.doc 均可）'),
         e('div', { style: { fontSize: 12, lineHeight: 1.8 } },
           '导入后左侧显示试卷原图，在题目上拖框即可得到答案与知识点。'),
       )
@@ -2208,7 +2247,7 @@ window.__ModuleLoader__.load({
         e('input', {
           ref: fileRef,
           type: 'file',
-          accept: 'application/pdf,.pdf,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          accept: 'application/pdf,.pdf,.doc,.docx,.rtf,.odt,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           'data-exam-pdf': '1',
           style: { display: 'none' },
           onChange: (event) => {

@@ -1,6 +1,6 @@
 {
   "name": "@local/exam-analyzer",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "description": "Import a PDF exam, box-select a question, and read its concepts, solution and similar questions.",
