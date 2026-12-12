@@ -157,6 +157,317 @@ window.__ModuleLoader__.load({
       return data
     }
 
+    /* ---------- Word（.docx）支持：纯浏览器渲染，不依赖 Office / LibreOffice ---------- */
+
+    const DOCX_MAX_PAGES = 40
+    const DOCX_PAGE_W = 794 // A4 @96dpi
+    const DOCX_PAGE_H = 1123
+    const DOCX_SCALE = 2
+
+    const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+    const M_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/math'
+    const A_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+    const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+
+    const attr = (el, name) => (el ? el.getAttributeNS(W_NS, name) : null)
+    const escHtml = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]))
+
+    /** 解析 docx 的 ZIP 目录（不依赖第三方库）。 */
+    const openDocx = async (arrayBuffer) => {
+      const buf = new Uint8Array(arrayBuffer)
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+      let eocd = -1
+      for (let i = buf.length - 22; i >= Math.max(0, buf.length - 66000); i -= 1) {
+        if (view.getUint32(i, true) === 0x06054b50) {
+          eocd = i
+          break
+        }
+      }
+      if (eocd < 0) throw new Error('这不是有效的 .docx 文件（找不到 ZIP 目录）')
+      const count = view.getUint16(eocd + 10, true)
+      const cdOffset = view.getUint32(eocd + 16, true)
+      const decoder = new TextDecoder('utf-8')
+      const entries = new Map()
+      let p = cdOffset
+      for (let i = 0; i < count; i += 1) {
+        if (view.getUint32(p, true) !== 0x02014b50) break
+        const method = view.getUint16(p + 10, true)
+        const compSize = view.getUint32(p + 20, true)
+        const nameLen = view.getUint16(p + 28, true)
+        const extraLen = view.getUint16(p + 30, true)
+        const commentLen = view.getUint16(p + 32, true)
+        const localOffset = view.getUint32(p + 42, true)
+        const name = decoder.decode(buf.subarray(p + 46, p + 46 + nameLen))
+        entries.set(name, { method, compSize, localOffset })
+        p += 46 + nameLen + extraLen + commentLen
+      }
+      const readEntry = async (name) => {
+        const entry = entries.get(name)
+        if (!entry) return null
+        const lp = entry.localOffset
+        if (view.getUint32(lp, true) !== 0x04034b50) return null
+        const nameLen = view.getUint16(lp + 26, true)
+        const extraLen = view.getUint16(lp + 28, true)
+        const start = lp + 30 + nameLen + extraLen
+        const raw = buf.subarray(start, start + entry.compSize)
+        if (entry.method === 0) return raw
+        if (typeof DecompressionStream === 'undefined') {
+          throw new Error('当前浏览器不支持解压 .docx，请升级 DSH 或改用 PDF')
+        }
+        const stream = new Blob([raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'))
+        return new Uint8Array(await new Response(stream).arrayBuffer())
+      }
+      return { entries, readEntry }
+    }
+
+    const bytesToDataUrl = (bytes, path) => {
+      const ext = String(path || '').split('.').pop().toLowerCase()
+      const mime =
+        ext === 'jpg' || ext === 'jpeg'
+          ? 'image/jpeg'
+          : ext === 'gif'
+            ? 'image/gif'
+            : ext === 'bmp'
+              ? 'image/bmp'
+              : ext === 'svg'
+                ? 'image/svg+xml'
+                : 'image/png'
+      let bin = ''
+      const chunk = 0x8000
+      for (let i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk))
+      }
+      return `data:${mime};base64,${btoa(bin)}`
+    }
+
+    /** word/document.xml → 接近原排版的 HTML（段落/表格/图片/上下标）。 */
+    const docxToHtml = async (arrayBuffer) => {
+      const zip = await openDocx(arrayBuffer)
+      const docBytes = await zip.readEntry('word/document.xml')
+      if (!docBytes) throw new Error('这个 .docx 里没有正文（word/document.xml）')
+      const xml = new TextDecoder('utf-8').decode(docBytes)
+      const doc = new DOMParser().parseFromString(xml, 'application/xml')
+      if (doc.getElementsByTagName('parsererror').length) throw new Error('docx 正文 XML 解析失败')
+
+      const rels = new Map()
+      const relBytes = await zip.readEntry('word/_rels/document.xml.rels')
+      if (relBytes) {
+        const relDoc = new DOMParser().parseFromString(new TextDecoder('utf-8').decode(relBytes), 'application/xml')
+        for (const rel of Array.from(relDoc.getElementsByTagName('Relationship'))) {
+          rels.set(rel.getAttribute('Id'), rel.getAttribute('Target'))
+        }
+      }
+      const mediaCache = new Map()
+      const mediaUrl = async (target) => {
+        const clean = String(target || '').replace(/^\.\.\//, '').replace(/^\//, '')
+        const full = clean.startsWith('word/') ? clean : `word/${clean}`
+        if (mediaCache.has(full)) return mediaCache.get(full)
+        let url = ''
+        const bytes = await zip.readEntry(full)
+        const ext = full.split('.').pop().toLowerCase()
+        if (bytes && ext !== 'emf' && ext !== 'wmf' && ext !== 'tif' && ext !== 'tiff') {
+          url = bytesToDataUrl(bytes, full)
+        }
+        mediaCache.set(full, url)
+        return url
+      }
+
+      const collectMath = (node) => {
+        const texts = Array.from(node.getElementsByTagNameNS(M_NS, 't'))
+        return texts.map((t) => t.textContent).join('')
+      }
+
+      const renderRun = async (run) => {
+        const rPr = run.getElementsByTagNameNS(W_NS, 'rPr')[0]
+        let style = ''
+        if (rPr) {
+          if (rPr.getElementsByTagNameNS(W_NS, 'b')[0]) style += 'font-weight:700;'
+          if (rPr.getElementsByTagNameNS(W_NS, 'i')[0]) style += 'font-style:italic;'
+          if (rPr.getElementsByTagNameNS(W_NS, 'u')[0]) style += 'text-decoration:underline;'
+          const sz = rPr.getElementsByTagNameNS(W_NS, 'sz')[0]
+          if (sz) {
+            const half = parseInt(attr(sz, 'val') || '0', 10)
+            if (half > 0) style += `font-size:${Math.round((half / 2) * 1.333)}px;`
+          }
+          const color = rPr.getElementsByTagNameNS(W_NS, 'color')[0]
+          if (color) {
+            const val = attr(color, 'val')
+            if (val && /^[0-9a-f]{6}$/i.test(val)) style += `color:#${val};`
+          }
+          const va = rPr.getElementsByTagNameNS(W_NS, 'vertAlign')[0]
+          if (va) {
+            const v = attr(va, 'val')
+            if (v === 'superscript') style += 'vertical-align:super;font-size:70%;'
+            if (v === 'subscript') style += 'vertical-align:sub;font-size:70%;'
+          }
+        }
+        let html = ''
+        for (const node of Array.from(run.childNodes)) {
+          if (node.nodeType !== 1) continue
+          const tag = node.localName
+          if (tag === 't') html += escHtml(node.textContent || '')
+          else if (tag === 'tab') html += '<span style="display:inline-block;width:2em"></span>'
+          else if (tag === 'br') html += '<br>'
+          else if (tag === 'noBreakHyphen') html += '-'
+          else if (tag === 'drawing' || tag === 'pict') {
+            const blips = [
+              ...Array.from(node.getElementsByTagNameNS(A_NS, 'blip')),
+              ...Array.from(node.getElementsByTagName('v:imagedata')),
+            ]
+            for (const blip of blips) {
+              const rid = blip.getAttributeNS(R_NS, 'embed') || blip.getAttributeNS(R_NS, 'id') || ''
+              const target = rels.get(rid)
+              if (!target) continue
+              const url = await mediaUrl(target)
+              if (url) html += `<img src="${url}" style="max-width:100%;vertical-align:middle;margin:2px 0" alt="">`
+            }
+          }
+        }
+        return html ? `<span style="${style}">${html}</span>` : ''
+      }
+
+      const renderParagraph = async (p) => {
+        const pPr = p.getElementsByTagNameNS(W_NS, 'pPr')[0]
+        let align = 'left'
+        let indent = ''
+        let extra = ''
+        if (pPr) {
+          const jc = pPr.getElementsByTagNameNS(W_NS, 'jc')[0]
+          if (jc) {
+            const v = attr(jc, 'val')
+            if (v === 'center') align = 'center'
+            else if (v === 'right' || v === 'end') align = 'right'
+            else if (v === 'both' || v === 'distribute') align = 'justify'
+          }
+          const ind = pPr.getElementsByTagNameNS(W_NS, 'ind')[0]
+          if (ind) {
+            const first = parseInt(attr(ind, 'firstLine') || '0', 10)
+            if (first > 0) indent = `text-indent:${Math.round(first / 20)}px;`
+            const left = parseInt(attr(ind, 'left') || '0', 10)
+            if (left > 0) extra += `margin-left:${Math.round(left / 20)}px;`
+          }
+          const spacing = pPr.getElementsByTagNameNS(W_NS, 'spacing')[0]
+          if (spacing) {
+            const before = parseInt(attr(spacing, 'before') || '0', 10)
+            const after = parseInt(attr(spacing, 'after') || '0', 10)
+            if (before > 0) extra += `margin-top:${Math.round(before / 20)}px;`
+            if (after > 0) extra += `margin-bottom:${Math.round(after / 20)}px;`
+          }
+          if (pPr.getElementsByTagNameNS(W_NS, 'numPr')[0]) extra += 'padding-left:1.6em;text-indent:-1.1em;'
+        }
+        let inner = ''
+        for (const node of Array.from(p.childNodes)) {
+          if (node.nodeType !== 1) continue
+          const tag = node.localName
+          if (tag === 'r') inner += await renderRun(node)
+          else if (tag === 'hyperlink') {
+            for (const r of Array.from(node.getElementsByTagNameNS(W_NS, 'r'))) inner += await renderRun(r)
+          } else if (tag === 'oMath' || tag === 'oMathPara') {
+            inner += `<span style="font-style:italic">${escHtml(collectMath(node))}</span>`
+          }
+        }
+        return `<p style="margin:0 0 6px;text-align:${align};${indent}${extra}">${inner || '&nbsp;'}</p>`
+      }
+
+      const renderTable = async (table) => {
+        let html = '<table style="border-collapse:collapse;width:100%;margin:6px 0;font-size:0.95em">'
+        for (const row of Array.from(table.getElementsByTagNameNS(W_NS, 'tr'))) {
+          html += '<tr>'
+          for (const cell of Array.from(row.getElementsByTagNameNS(W_NS, 'tc'))) {
+            let inner = ''
+            for (const node of Array.from(cell.children)) {
+              if (node.localName === 'p') inner += await renderParagraph(node)
+              else if (node.localName === 'tbl') inner += await renderTable(node)
+            }
+            const gridSpan = cell.getElementsByTagNameNS(W_NS, 'gridSpan')[0]
+            const span = parseInt(attr(gridSpan, 'val') || '1', 10)
+            html += `<td colspan="${span || 1}" style="border:1px solid #888;padding:3px 5px;vertical-align:top">${inner || '&nbsp;'}</td>`
+          }
+          html += '</tr>'
+        }
+        return `${html}</table>`
+      }
+
+      const body = doc.getElementsByTagNameNS(W_NS, 'body')[0] || doc.documentElement
+      let html = ''
+      for (const node of Array.from(body.children)) {
+        if (node.localName === 'p') html += await renderParagraph(node)
+        else if (node.localName === 'tbl') html += await renderTable(node)
+        else if (node.localName === 'sdt') {
+          for (const inner of Array.from(node.getElementsByTagNameNS(W_NS, 'p'))) html += await renderParagraph(inner)
+        }
+      }
+      if (!html.trim()) throw new Error('这个 .docx 里没有可显示的正文内容')
+      return html
+    }
+
+    /** 把 HTML 按页切片并光栅化（SVG foreignObject → canvas）。 */
+    const rasterizeHtml = async (html, onProgress) => {
+      const holder = document.createElement('div')
+      holder.style.cssText = `position:fixed;left:-10000px;top:0;width:${DOCX_PAGE_W}px;background:#fff;color:#111;font-family:"Microsoft YaHei","SimSun",system-ui,sans-serif;font-size:15px;line-height:1.65;padding:40px 44px;box-sizing:border-box`
+      holder.innerHTML = html
+      document.body.appendChild(holder)
+      try {
+        const blocks = Array.from(holder.children)
+        if (!blocks.length) throw new Error('Word 文档没有内容')
+        const innerH = DOCX_PAGE_H - 80
+        const pages = []
+        let startBlock = 0
+        while (startBlock < blocks.length && pages.length < DOCX_MAX_PAGES) {
+          const baseTop = blocks[startBlock].offsetTop
+          let endBlock = startBlock
+          while (
+            endBlock + 1 < blocks.length &&
+            blocks[endBlock + 1].offsetTop + blocks[endBlock + 1].offsetHeight - baseTop <= innerH
+          ) {
+            endBlock += 1
+          }
+          const bottom = blocks[endBlock].offsetTop + blocks[endBlock].offsetHeight
+          pages.push({ top: baseTop - 40, height: Math.max(120, Math.min(innerH, bottom - baseTop + 20)) })
+          startBlock = endBlock + 1
+        }
+
+        const urls = []
+        for (let i = 0; i < pages.length; i += 1) {
+          const page = pages[i]
+          if (onProgress) onProgress(i + 1, pages.length)
+          // 用「静态定位」的克隆来序列化，避免把 holder 的左偏移带进画布
+          const clone = holder.cloneNode(true)
+          clone.style.position = 'static'
+          clone.style.left = '0'
+          clone.style.top = '0'
+          clone.style.marginTop = `${-page.top}px`
+          const serialized = new XMLSerializer().serializeToString(clone)
+          const svg =
+            `<svg xmlns="http://www.w3.org/2000/svg" width="${DOCX_PAGE_W}" height="${DOCX_PAGE_H}">` +
+            `<foreignObject x="0" y="0" width="${DOCX_PAGE_W}" height="${DOCX_PAGE_H}">` +
+            `${serialized}` +
+            `</foreignObject></svg>`
+          const src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
+          await new Promise((resolve) => {
+            const img = new Image()
+            img.onload = () => {
+              const canvas = document.createElement('canvas')
+              canvas.width = DOCX_PAGE_W * DOCX_SCALE
+              canvas.height = DOCX_PAGE_H * DOCX_SCALE
+              const ctx = canvas.getContext('2d')
+              ctx.fillStyle = '#fff'
+              ctx.fillRect(0, 0, canvas.width, canvas.height)
+              ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+              urls.push({ url: canvas.toDataURL('image/png'), width: canvas.width, height: canvas.height })
+              resolve()
+            }
+            img.onerror = () => resolve()
+            img.src = src
+          })
+        }
+        if (!urls.length) throw new Error('Word 文档渲染失败（浏览器无法光栅化该内容）')
+        return urls
+      } finally {
+        holder.remove()
+      }
+    }
+
     const BANK_SUBJECTS = ['数学', '物理', '化学', '生物', '语文', '英语', '道法', '历史', '地理', '其他']
 
     function cropFromImage(page, box) {
@@ -1347,8 +1658,32 @@ window.__ModuleLoader__.load({
         setMode('single')
         setAllPages([])
         setDetailItems([])
-        setStatus('正在解析 PDF…')
+        const lowerName = String(file.name || '').toLowerCase()
+        const isDocx = lowerName.endsWith('.docx')
+        const isLegacyDoc = lowerName.endsWith('.doc')
+        setStatus(isDocx ? '正在解析 Word 文档…' : '正在解析 PDF…')
         try {
+          if (isLegacyDoc) {
+            throw new Error('暂不支持老的 .doc 格式：请在 Word 里「另存为」.docx（或 PDF）后再导入')
+          }
+          if (isDocx) {
+            const html = await docxToHtml(await file.arrayBuffer())
+            setStatus('正在排版…')
+            const shotPages = await rasterizeHtml(html, (done, total) =>
+              setStatus(`正在生成第 ${done} / ${total} 页…`),
+            )
+            setDoc({
+              name: file.name,
+              pages: shotPages.map((page, index) => ({
+                index,
+                url: page.url,
+                width: page.width,
+                height: page.height,
+              })),
+            })
+            setCurrent(0)
+            return
+          }
           const bytes = new Uint8Array(await file.arrayBuffer())
           const pdfjs = await loadPdfjs()
           const pdf = await pdfjs.getDocument({ data: bytes, isEvalSupported: false }).promise
@@ -1779,7 +2114,7 @@ window.__ModuleLoader__.load({
         },
         e('div', { style: { fontSize: 34, marginBottom: 10 } }, '📄'),
         e('div', { style: { fontSize: 14, fontWeight: 600, color: T.text, marginBottom: 6 } },
-          '选择或拖入一份 PDF 试卷'),
+          '选择或拖入一份 PDF / Word 试卷'),
         e('div', { style: { fontSize: 12, lineHeight: 1.8 } },
           '导入后左侧显示试卷原图，在题目上拖框即可得到答案与知识点。'),
       )
@@ -1873,7 +2208,7 @@ window.__ModuleLoader__.load({
         e('input', {
           ref: fileRef,
           type: 'file',
-          accept: 'application/pdf,.pdf',
+          accept: 'application/pdf,.pdf,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document',
           'data-exam-pdf': '1',
           style: { display: 'none' },
           onChange: (event) => {
@@ -1955,7 +2290,7 @@ window.__ModuleLoader__.load({
                     },
                     `题库${bankTotal ? ` ${bankTotal}` : ''}`,
                   ),
-                  e('button', { style: S.btn, onClick: () => fileRef.current?.click() }, '换一份 PDF'),
+                  e('button', { style: S.btn, onClick: () => fileRef.current?.click() }, '换一份试卷'),
                   e(
                     'button',
                     { style: S.btn, onClick: () => setMaxed((v) => !v), title: '最大化 / 还原' },

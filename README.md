@@ -1,10 +1,10 @@
 # 试卷解析镜 · Exam Lens
 
-> 导入 PDF 试卷 → 鼠标框选一道题 → 右侧立刻给出**答案、知识点、可迁移知识点、分步解析、相似题**。
+> 导入 PDF / Word 试卷 → 鼠标框选一道题 → 右侧立刻给出**答案、知识点、可迁移知识点、分步解析、相似题**。
 
-面向初中理科（数学 / 物理 / 化学）的 DSH 插件：保留原始试卷版面，按题框选，逐题解析。
+面向初中理科（数学 / 物理 / 化学）的 DSH 插件：保留试卷版面，按题框选，逐题解析。
 
-![version](https://img.shields.io/badge/version-1.2.0-4d6bfe)
+![version](https://img.shields.io/badge/version-1.3.0-4d6bfe)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![deps](https://img.shields.io/badge/runtime%20deps-0-success)
 
@@ -26,6 +26,7 @@
 ## 功能
 
 - **原版式阅读**：浏览器端用 pdf.js 逐页渲染 PDF（扫描件、矢量 PDF、图文混排都行），左侧就是试卷原样。
+- **也支持 Word（.docx）**：浏览器内解压重排 + 光栅化，**不需要装 Office 或 LibreOffice**，之后流程与 PDF 一致。
 - **框选即解析**：拖一个框把题干和选项圈进去，右侧输出
   `原题截图（点击放大）→ 识别到的题目 → 答案 → 知识点 → 可迁移知识 → 分步解析 → 3 道相似题（含选项与答案）`。
 - **学科自适应**：自动判断数学 / 物理 / 化学，化学会要求配平、标条件、化学式用下标。
@@ -41,7 +42,7 @@
 ### 方式一：tgz（推荐）
 
 ```text
-plugin_manager  action=install_bundle  target=D:\plugins\exam-analyzer-1.2.0.tgz
+plugin_manager  action=install_bundle  target=D:\plugins\exam-analyzer-1.3.0.tgz
 ```
 
 ### 方式二：克隆仓库后直接用目录
@@ -63,7 +64,7 @@ plugin_manager  action=install_bundle  target=<仓库目录的绝对路径>
 
 ## 使用
 
-1. 点右下角「📄 试卷解析」→ 选择或拖入 PDF；
+1. 点右下角「📄 试卷解析」→ 选择或拖入 **PDF / Word（.docx）**；
 2. 左侧翻到要做的题，在题目上按住鼠标拖框（题干 + 选项一起框最准）；
 3. 右侧看答案、知识点、解析、相似题；
 4. 想整理错题：选学科 → 「存入题库」，之后点顶部「题库 N」检索。
@@ -75,19 +76,21 @@ plugin_manager  action=install_bundle  target=<仓库目录的绝对路径>
 - 标签页最小化时 PDF 渲染暂停，切回前台继续；单份最多 40 页，首屏约 1 秒/页。
 - 相似题里的 SVG 示意图是模型按题意画的，仅供参考，精确图形以原题为准。
 - 题库里的图按「上/下/左/右/整图」方位裁剪，复杂版面可能带一点邻近文字。
+- Word（.docx）在浏览器内重排：公式（OMML）退化为纯文本，分栏/文本框/艺术字可能与 Word 里不一致；
+  老的 `.doc` 不支持，请先另存为 `.docx` 或 PDF。
 
 ## 开发
 
 ```text
 index.js           Host 端：pdf.js 静态资源、/analyze、/solve-page、/locate-figure、/bank/*
-client.js          Web 端：shell.overlay 面板、pdf.js 渲染、框选、结果渲染
+client.js          Web 端：shell.overlay 面板、pdf.js 渲染、docx 解析与光栅化、框选、结果渲染
 cordis.patch.yml   插件注入配置
 vendor/            pdf.js（内置，勿删）
 locale/            中英文案
 dist/              打好的 tgz / zip
 ```
 
-接口与容错细节见 [README.md 的实现章节](./README.md#实现)（即本文件下方内容）。
+接口与容错细节见 [docs/技术说明.md](./docs/技术说明.md)。
 
 ## License
 
